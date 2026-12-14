@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install requests pydantic google-genai python-jobspy pandas
+          pip install requests pydantic google-genai python-jobspy pandas fpdf2
 
       - name: Run Job Sourcing Agent
         env:

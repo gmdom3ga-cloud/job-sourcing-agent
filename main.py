@@ -7,6 +7,7 @@ import calendar
 import sqlite3
 import hashlib
 import time
+import tempfile
 import xml.etree.ElementTree as ET
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
@@ -14,6 +15,7 @@ from datetime import datetime, timezone, timedelta, date
 from typing import Literal, List
 import requests
 from pydantic import BaseModel
+from fpdf import FPDF
 from google import genai
 from google.genai import types
 from jobspy import scrape_jobs
@@ -34,6 +36,12 @@ BATCH_SIZE = 6
 MAX_JOBS_PER_PROFILE = 90
 DB_RETENTION_DAYS = 90
 SERPAPI_TEST_RESERVE_RATIO = 0.15
+
+# --- CANDIDATE CONTACT & HEADER INFO (PDF) ---
+MATIN_CONTACT_LINE = (
+    "+46 70 094 18 80 | kontakt.matin@gmail.com | "
+    "linkedin.com/in/matin-ahmadi-366632222 | Orebro / Stockholm"
+)
 
 # --- LOCATION LISTS ---
 STOCKHOLM_LOCATIONS = [
@@ -80,7 +88,6 @@ ANTHON_ALLOWED_LOCATIONS = STOCKHOLM_LOCATIONS
 
 # --- EXCLUSION KEYWORDS ---
 COMMON_EXCLUDED_KEYWORDS = [
-    # Search/Aggregator Directory Pages, News & Non-Target Portals
     "jobs i ",
     "jobs in ",
     "jobs near",
@@ -88,13 +95,11 @@ COMMON_EXCLUDED_KEYWORDS = [
     "ziprecruiter",
     "presskonferens",
     "redhawks",
-    # Seniority & Non-Target IT/Network
     "senior ",
     "linux",
     "network",
     "säkerhet",
     "it-",
-    # Pure Wet-Lab Chemistry, Biology & Food Science
     "biokemist",
     "kemist",
     "kemiingenjör",
@@ -105,7 +110,6 @@ COMMON_EXCLUDED_KEYWORDS = [
     "farmaceut",
     "livsmedel",
     "food",
-    # Construction, Civil, Building, HVAC & Electrical Infrastructure
     "bygg",
     "konstruktör",
     "konstruktion",
@@ -124,7 +128,6 @@ COMMON_EXCLUDED_KEYWORDS = [
     "arbetsledare bygg",
     "fastighets",
     "kärnkraft",
-    # Pure Software, Web, IT & Cloud Engineering
     "software",
     "mjukvaru",
     "utvecklare",
@@ -146,7 +149,6 @@ COMMON_EXCLUDED_KEYWORDS = [
     "application specialist",
     "it-arkitekt",
     "it-konsult",
-    # Healthcare, Education & Pure Accounting
     "sjuksköterska",
     "läkare",
     "lärare",
@@ -165,7 +167,6 @@ DEFENSE_KEYWORDS = [
     "foi",
 ]
 
-# Matin excludes defense; Anthon allows defense!
 MATIN_EXCLUDED_KEYWORDS = COMMON_EXCLUDED_KEYWORDS + DEFENSE_KEYWORDS
 ANTHON_EXCLUDED_KEYWORDS = COMMON_EXCLUDED_KEYWORDS
 
@@ -431,6 +432,19 @@ class BatchEvaluation(BaseModel):
     evaluations: List[JobEvaluation]
 
 
+class CoverLetterItem(BaseModel):
+    job_index: int
+    language: Literal["sv", "en"] = "sv"
+    greeting_and_intro: str
+    why_fit: str
+    relevant_experience: str
+    daily_contribution_and_closing: str
+
+
+class CoverLetterBatch(BaseModel):
+    letters: List[CoverLetterItem]
+
+
 MATIN_SYSTEM_PROMPT = """
 You are an expert technical recruiter in Scandinavia. Evaluate EVERY numbered job in the batch against Matin Ahmadi's profile, preserve its exact `job_index`, and assign an `overall_score` (1-10) and `fit_verdict`.
 
@@ -497,6 +511,47 @@ You are an expert technical recruiter in Stockholm, Sweden. Evaluate EVERY numbe
 - 9-10 (`APPLY`): Graduate/trainee/entry-level (0-2 yrs exp) in Industrial Engineering & Management, project engineering/management, supply chain/logistics, sustainability engineering, production/process/quality engineering, or business/product development in the Stockholm area.
 - 7-8 (`CONSIDER`): Solid engineering, operations, analyst, or project role in the Stockholm area (2-3+ yrs exp) with strong overlap with Anthon's M.Sc. IEM profile.
 - 1-6 (`SKIP`): Weak overlap, 5+ yrs senior role, outside Stockholm area, or excluded sector.
+"""
+
+COVER_LETTER_SYSTEM_PROMPT = """
+You write tailored, honest, natural 1-page cover letters for Matin Ahmadi based on the specific job ad and verified facts only.
+
+### LANGUAGE & LENGTH RULES:
+- Match `language` (`"sv"` for Swedish ads, `"en"` for English ads).
+- Keep total combined length across all 4 sections around **340–430 words** so the rendered PDF fits cleanly on **1 single A4 page** (never spill onto page 2).
+- Use plain ASCII hyphens (`-`) instead of em-dashes or en-dashes.
+- NEVER include job IDs, requisition numbers, or ad reference codes inside the letter text.
+- NEVER invent numbers, employers, or claims. If a requirement/experience gap exists (e.g., 2-3 years experience vs recent graduate, or a specific tool), address it honestly and constructively with transferable skills and fast learning.
+
+### 4-SECTION STRUCTURE:
+1. `greeting_and_intro` (~55–75 words): Greeting, role, company/location, dual M.Sc. in Industrial Management & Engineering (300 ECTS) and M.Sc. in Mechanical Engineering (120 ECTS) from Orebro University (plus B.Sc. Business Administration coursework / BI Oslo exchange), and why this role/company caught attention.
+2. `why_fit` (~75–95 words): Why this company's operations, product/process flow, or graduate/engineering setup fits Matin's goals and engineering mindset.
+3. `relevant_experience` (~135–165 words): Connect ad needs to verified projects:
+   - AstraZeneca QC Site Resp/Steriles (Sodertalje): discrete-event digital twin in Siemens Tecnomatix Plant Simulation (SimTalk) on 4,100+ historical analyses (GQC-LIMS / Kanbanize), Gemba, 5 Whys, VSM, root-cause analysis -> -61.3% median delay, -56% failure rate.
+   - Epiroc Rock Drills AB (Master thesis, Top Grade 5): real-time hydromechanical simulation in Hopsan & C++ (up to 7.6x faster than real-time), 7 modular components, empirical test-bench validation within 15% error margin, PDCA, FMEA, MS Project, Windchill PLM.
+   - AkzoNobel (SAP ERP & material flow), Malmo stad (Excel financial/investment models, supervising 15-19 interns), Orebro University (TA in mechanics/CAD/physics).
+4. `daily_contribution_and_closing` (~75–95 words): Analytical, structured, cross-functional teamwork; Python, SQL, Power BI, Excel, MATLAB/Simulink, CAD, and AI workflow automation (GitHub Copilot, Claude Code); fluent Swedish & English, Class B license / commuting/relocation flexibility; polite closing and sign-off ("Vanliga halsningar, Matin Ahmadi" in SV or "Sincerely, Matin Ahmadi" in EN).
+
+### FEW-SHOT STYLE EXAMPLES:
+<example_sv_role>
+Hej rekryteringsteamet!
+Mitt namn ar Matin Ahmadi och jag ar nyexaminerad civilingenjor i industriell ekonomi med en parallell masterexamen i maskinteknik fran Orebro universitet. Jag blev valdigt intresserad av tjansten eftersom rollen stammer val overens med bade mina karriarmal och det jag tycker ar roligast att arbeta med: att kombinera processteknisk problemlosning, dataanalys, digitalisering och standiga forbattringar.
+Det som lockar mig sarskilt ar kombinationen av konkret verksamhetsnara arbete, utredning av avvikelser, projekt/forbattringar och uppfoljning over tid. Jag trivs i miljoer dar man far arbeta nara bade drift, utrustning och tvarfunktionella team for att omsatta data till praktiska forbattringar.
+Under mitt civilingenjoursprojekt pa AstraZeneca QC Site Resp/Steriles i Sodertalje byggde jag en digital tvilling i Siemens Tecnomatix Plant Simulation over 4 100 laboratorieanalyser (GQC-LIMS och Kanbanize) med Gemba, 5 Varfor, vardeflodesanalys och rotorsaksanalys, vilket gav 61,3 procent kortare medianforsening och 56 procent lagre felutfall. Pa Epiroc (hogsta betyg 5 pa examensarbetet) utvecklade jag realtidssimulering i Hopsan och C++ med validering mot provrigg inom 15 procent felmarginal, FMEA och PDCA, kompletterat med SAP ERP pa AkzoNobel och ekonomiska kalkyler pa Malmo stad.
+I vardagen ar jag analytisk, strukturerad och prestigelos i samarbetet, med god vana av Python, SQL, Power BI, Excel samt AI-stod i arbetsfloden. Jag uttrycker mig obehindrat pa svenska och engelska, har B-korkort och pendlar smidigt. Tack for att ni tar er tid att lasa min ansokan - jag ser fram emot att beratta mer pa en intervju.
+Vanliga halsningar,
+Matin Ahmadi
+</example_sv_role>
+
+<example_en_graduate>
+Dear Recruitment Team,
+My name is Matin Ahmadi, and I hold a dual MSc in Industrial Management and Engineering (300 ECTS) and MSc in Mechanical Engineering (120 ECTS) from Orebro University, alongside a BSc in Business Administration (coursework completed, thesis remaining) and an exchange semester at BI Norwegian Business School in Oslo. I am excited to apply because this opportunity matches both my career goals and how I like to work: combining operational problem-solving, data analysis, structured improvement, and cross-functional collaboration.
+What appeals to me most is the breadth of exposure across operations, project execution, and continuous improvement, working closely with technical and commercial stakeholders to turn data into reliable execution.
+At AstraZeneca QC Site Resp/Steriles in Sodertalje, I built a discrete-event digital twin in Siemens Tecnomatix Plant Simulation (SimTalk) across more than 4,100 historical records (GQC-LIMS and Kanbanize) using Gemba, 5 Whys, Value Stream Mapping, and root-cause analysis, cutting simulated median delay by 61.3 percent and failure rate by 56 percent. In my Master's thesis at Epiroc (Top Grade 5), I developed a real-time hydromechanical model in Hopsan and C++ validated against test-bench data within a 15 percent error margin alongside PDCA, FMEA, and MS Project, supported by SAP ERP experience at AkzoNobel and financial modeling at the City of Malmo.
+Day to day, I bring strong analytical discipline, clear communication in Swedish and English, practical Python/SQL/Power BI/Excel skills, and workflow automation with tools like GitHub Copilot and Claude Code. Thank you for considering my application; I look forward to the conversation.
+Sincerely,
+Matin Ahmadi
+</example_en_graduate>
 """
 
 
@@ -580,7 +635,6 @@ def save_seen_job(
     score: int,
     today_iso: str,
 ) -> int:
-    """Inserts job for profile if unseen and returns its persistent integer job_id."""
     row = conn.execute(
         "SELECT job_id FROM seen_jobs WHERE profile = ? AND job_hash = ?",
         (profile, job["hash"]),
@@ -702,7 +756,6 @@ def is_fuzzy_duplicate(
 
 
 def is_non_job_landing_title(title: str) -> bool:
-    """Filters out bare municipality/city landing pages like 'Lunds kommun' or 'Västerås - Västerås'."""
     cleaned = re.sub(r"[^a-zåäöøæ\s]", " ", title.lower())
     words = [w for w in cleaned.split() if w not in ("kommun", "stad", "region", "län", "county")]
     unique_words = set(words)
@@ -748,8 +801,179 @@ def clean_str(val) -> str:
     return str(val).strip()
 
 
+def to_pdf_ascii(text: str) -> str:
+    """Normalizes dashes and non-Latin punctuation safely for core FPDF Helvetica encoding."""
+    replacements = {
+        "\u2014": "-",  # em-dash
+        "\u2013": "-",  # en-dash
+        "\u2212": "-",  # minus sign
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2022": "-",
+        "\u00a0": " ",
+        "å": "a",
+        "ä": "a",
+        "ö": "o",
+        "Å": "A",
+        "Ä": "A",
+        "Ö": "O",
+        "ø": "o",
+        "Ø": "O",
+        "æ": "ae",
+        "Æ": "AE",
+    }
+    out = text or ""
+    for k, v in replacements.items():
+        out = out.replace(k, v)
+    return out.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def build_cover_letter_pdf(
+    job_id: int,
+    eval_data: JobEvaluation,
+    letter: CoverLetterItem,
+    today_iso: str,
+    out_dir: str,
+) -> str:
+    """Renders a clean, strictly 1-page A4 cover letter PDF and returns its file path."""
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=False)
+    pdf.add_page()
+
+    # Margins: 16mm left/right, 14mm top
+    pdf.set_margins(16, 14, 16)
+    pdf.set_y(14)
+
+    # Header block: Name & Title
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.set_text_color(20, 30, 48)
+    pdf.cell(0, 7, to_pdf_ascii("Matin Ahmadi"), ln=True)
+
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_text_color(70, 80, 95)
+    pdf.cell(
+        0,
+        4.5,
+        to_pdf_ascii("Civilingenjor Industriell Ekonomi & M.Sc. Maskinteknik"),
+        ln=True,
+    )
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.cell(0, 4.5, to_pdf_ascii(MATIN_CONTACT_LINE), ln=True)
+
+    # Role & Date line (no job IDs inside the letter body)
+    pdf.set_font("Helvetica", "I", 8.5)
+    pdf.set_text_color(95, 105, 120)
+    role_line = f"Application: {eval_data.job_title} - {eval_data.company} | {today_iso}"
+    pdf.cell(0, 5, to_pdf_ascii(role_line), ln=True)
+
+    # Divider rule
+    y_line = pdf.get_y() + 1
+    pdf.set_draw_color(180, 190, 205)
+    pdf.line(16, y_line, 194, y_line)
+    pdf.set_y(y_line + 3.5)
+
+    # Body paragraphs (tuned spacing to guarantee 1 single A4 page)
+    paragraphs = [
+        letter.greeting_and_intro,
+        letter.why_fit,
+        letter.relevant_experience,
+        letter.daily_contribution_and_closing,
+    ]
+    pdf.set_font("Helvetica", "", 9.8)
+    pdf.set_text_color(25, 25, 25)
+
+    for idx_p, para in enumerate(paragraphs):
+        clean_p = to_pdf_ascii((para or "").strip())
+        if not clean_p:
+            continue
+        # Stop cleanly if approaching bottom of A4 (282mm) so page 2 never triggers
+        if pdf.get_y() > 268:
+            break
+        pdf.multi_cell(0, 4.45, clean_p)
+        if idx_p < len(paragraphs) - 1:
+            pdf.ln(2.2)
+
+    safe_company = re.sub(r"[^A-Za-z0-9_-]+", "_", to_pdf_ascii(eval_data.company))[:24]
+    filename = f"Personligt_Brev_ID{job_id}_{safe_company}.pdf"
+    filepath = os.path.join(out_dir, filename)
+    pdf.output(filepath)
+    return filepath
+
+
+def generate_cover_letters_batch(
+    client: genai.Client,
+    matched_items: list[tuple[int, JobEvaluation, dict]],
+    skip_primary: bool,
+) -> tuple[dict[int, CoverLetterItem], bool]:
+    """Generates tailored 1-page cover letters for all matched jobs in a SINGLE Gemini request."""
+    if not matched_items:
+        return {}, skip_primary
+
+    blocks = []
+    for idx, (jid, ev, job) in enumerate(matched_items):
+        block = (
+            f"=== LETTER_JOB_INDEX: {idx} (DB_ID: #{jid}) ===\n"
+            f"Role: {ev.job_title}\n"
+            f"Company: {ev.company}\n"
+            f"Location: {ev.location}\n"
+            f"Language Required: {ev.language_required}\n"
+            f"Match Rationale: {ev.match_rationale}\n"
+            f"Key Matches: {', '.join(ev.matching_skills[:4])}\n"
+            f"Watchouts / Gaps: {', '.join(ev.gaps_or_requirements[:2])}\n"
+            f"Job Description:\n{job.get('description', '')[:2200]}"
+        )
+        blocks.append(block)
+
+    prompt_text = "\n\n".join(blocks)
+    models_to_try = (
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        if skip_primary
+        else [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]
+    )
+    backoff_seconds = [5, 10, 15, 20]
+
+    for attempt, model_name in enumerate(models_to_try):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt_text,
+                config=types.GenerateContentConfig(
+                    system_instruction=COVER_LETTER_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=CoverLetterBatch,
+                    temperature=0.35,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
+                ),
+            )
+            letters = response.parsed.letters if response.parsed else []
+            by_idx = {item.job_index: item for item in letters if 0 <= item.job_index < len(matched_items)}
+            if by_idx:
+                print(
+                    f"Generated {len(by_idx)}/{len(matched_items)} cover letters in 1 batch via {model_name}",
+                    flush=True,
+                )
+                return by_idx, skip_primary
+        except Exception as e:
+            err_str = str(e)
+            print(f"Cover letter attempt {attempt + 1} ({model_name}) failed: {err_str[:140]}", flush=True)
+            is_404 = "404" in err_str or "NOT_FOUND" in err_str
+            if model_name == "gemini-4-hydrogen" and ("RESOURCE_EXHAUSTED" in err_str or is_404):
+                skip_primary = True
+            if is_404:
+                continue
+            time.sleep(backoff_seconds[min(attempt, len(backoff_seconds) - 1)])
+
+    return {}, skip_primary
+
+
 def enrich_xray_page(url: str, fallback_snippet: str) -> tuple[str, str, str]:
-    """Fetches static JobPosting JSON-LD or meta description from a single-job URL."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -840,7 +1064,6 @@ def register_job(
 
 # --- SERPAPI DUAL-KEY QUOTA PACING (RENEW DAY 12 & DAY 20, TUE-SAT RUNS) ---
 def get_next_renewal_date(today: date, renew_day: int) -> date:
-    """Returns the next occurrence of `renew_day` (e.g. 12th or 20th) strictly after `today`."""
     if today.day < renew_day:
         last_day = calendar.monthrange(today.year, today.month)[1]
         return date(today.year, today.month, min(renew_day, last_day))
@@ -854,11 +1077,9 @@ def get_next_renewal_date(today: date, renew_day: int) -> date:
 
 
 def count_tue_sat_runs_until(today: date, renewal_date: date) -> int:
-    """Counts remaining Tue-Sat morning runs from `today` up to the day before `renewal_date`."""
     active_days = 0
     cursor = today
     while cursor < renewal_date:
-        # Python weekday(): Mon=0, Tue=1, Wed=2, Thu=3, Fri=4, Sat=5, Sun=6
         if cursor.weekday() in (1, 2, 3, 4, 5):
             active_days += 1
         cursor += timedelta(days=1)
@@ -900,10 +1121,6 @@ def inspect_serpapi_account(api_key: str, renew_day: int, label: str) -> dict:
 
 
 def compute_dual_budgets() -> dict:
-    """
-    Key 1 (renews 12th): 100% Matin (250/mo -> ~213 spendable)
-    Key 2 (renews 20th): 50% Matin / 50% Anthon (125/mo -> ~106 spendable each)
-    """
     acc1 = inspect_serpapi_account(SERPAPI_KEY_1, renew_day=12, label="Key1(Matin)")
     acc2 = inspect_serpapi_account(SERPAPI_KEY_2, renew_day=20, label="Key2(Shared)")
 
@@ -938,7 +1155,7 @@ def compute_dual_budgets() -> dict:
     }
 
 
-# --- SCRAPER 1: ARBETSFÖRMEDLINGEN (PLATSBANKEN) ---
+# --- SCRAPERS ---
 def fetch_af_jobs(
     seen_in_batch: set,
     batch_title_pairs: list[tuple[str, str]],
@@ -986,7 +1203,6 @@ def fetch_af_jobs(
     return added
 
 
-# --- SCRAPER 2: TEAMTAILOR DIRECT RSS FEEDS ---
 def fetch_teamtailor_jobs(
     seen_in_batch: set,
     batch_title_pairs: list[tuple[str, str]],
@@ -1036,7 +1252,6 @@ def fetch_teamtailor_jobs(
     return added
 
 
-# --- SCRAPER 3: JOBSPY (INDEED 7-DAY WINDOW) ---
 def fetch_jobspy_jobs(
     seen_in_batch: set,
     batch_title_pairs: list[tuple[str, str]],
@@ -1091,7 +1306,6 @@ def fetch_jobspy_jobs(
     return added
 
 
-# --- SCRAPER 4: SERPAPI X-RAY WITH CURSOR ROTATION ---
 def run_xray_queries(
     conn: sqlite3.Connection,
     cursor_key: str,
@@ -1251,7 +1465,7 @@ def evaluate_batch(
     return [], skip_primary
 
 
-# --- DISCORD SENDER (ID + TEXT FIRST + RAW COPYABLE LINK BELOW + UNIQUE COLORS) ---
+# --- DISCORD SENDER (ID + TEXT FIRST + RAW COPYABLE LINK BELOW + OPTIONAL PDF) ---
 def send_discord_embed(
     webhook_url: str,
     job_id: int,
@@ -1261,23 +1475,24 @@ def send_discord_embed(
     run_date: str,
     today: date,
     is_unique_anthon: bool = False,
+    pdf_path: str | None = None,
 ):
     if not webhook_url:
         return
 
     if is_unique_anthon:
         if eval_data.overall_score >= 9:
-            color = 0x3498DB  # Blue: Unique + 9-10
+            color = 0x3498DB
             badge = "🔵 UNIK TOP MATCH"
         else:
-            color = 0xE67E22  # Orange: Unique + 7-8
+            color = 0xE67E22
             badge = "🟠 UNIK"
     else:
         if eval_data.overall_score >= 9:
-            color = 0x2ECC71  # Green: Standard/Shared + 9-10
+            color = 0x2ECC71
             badge = "🟢 TOP MATCH"
         else:
-            color = 0xF1C40F  # Yellow: Standard/Shared + 7-8
+            color = 0xF1C40F
             badge = "🟡"
 
     apply_url = job.get("apply_url") or "https://arbetsformedlingen.se/platsbanken"
@@ -1316,13 +1531,21 @@ def send_discord_embed(
     elif eval_data.overall_score >= 9:
         header_tag = f"🔥 **9–10/10 High-Priority Match** (ID `#{job_id}`)\n"
 
-    content_text = f"{header_tag}🔗 **Ansök / Kopiera länk (ID #{job_id}):**\n{apply_url}"
+    pdf_note = " 📄 *(Personligt brev PDF bifogad)*" if pdf_path and os.path.exists(pdf_path) else ""
+    content_text = f"{header_tag}🔗 **Ansök / Kopiera länk (ID #{job_id}):**{pdf_note}\n{apply_url}"
+    payload_obj = {"content": content_text, "embeds": [embed]}
 
-    resp = requests.post(
-        webhook_url,
-        json={"content": content_text, "embeds": [embed]},
-        timeout=15,
-    )
+    if pdf_path and os.path.exists(pdf_path):
+        with open(pdf_path, "rb") as fh:
+            resp = requests.post(
+                webhook_url,
+                data={"payload_json": json.dumps(payload_obj)},
+                files={"file": (os.path.basename(pdf_path), fh, "application/pdf")},
+                timeout=20,
+            )
+    else:
+        resp = requests.post(webhook_url, json=payload_obj, timeout=15)
+
     if resp.status_code not in (200, 204):
         print(f"Discord webhook error {resp.status_code}: {resp.text}", flush=True)
     time.sleep(1.5)
@@ -1531,22 +1754,41 @@ def main():
         time.sleep(2)
 
     # =========================================================================
-    # PHASE 3: DELIVER TO MATIN'S & ANTHON'S DISCORD CHANNELS
+    # PHASE 3: SINGLE-BATCH COVER LETTERS + DELIVER TO DISCORD
     # =========================================================================
     updated_budgets = compute_dual_budgets()
     quota_footer = updated_budgets["status_summary"]
 
     matin_matches.sort(key=lambda x: x[1].overall_score, reverse=True)
-    for jid, ev, job_item in matin_matches[:25]:
-        send_discord_embed(
-            DISCORD_WEBHOOK_URL_MATIN, jid, ev, job_item, quota_footer, run_date, today,
-            is_unique_anthon=False,
-        )
+    top_matin_matches = matin_matches[:25]
+    letters_map, skip_primary = generate_cover_letters_batch(client, top_matin_matches, skip_primary)
+
+    with tempfile.TemporaryDirectory() as tmp_pdf_dir:
+        for idx_m, (jid, ev, job_item) in enumerate(top_matin_matches):
+            pdf_file = None
+            letter_obj = letters_map.get(idx_m)
+            if letter_obj:
+                try:
+                    pdf_file = build_cover_letter_pdf(jid, ev, letter_obj, today_iso, tmp_pdf_dir)
+                except Exception as e:
+                    print(f"[PDF] Error building letter for ID #{jid}: {e}", flush=True)
+
+            send_discord_embed(
+                DISCORD_WEBHOOK_URL_MATIN,
+                jid,
+                ev,
+                job_item,
+                quota_footer,
+                run_date,
+                today,
+                is_unique_anthon=False,
+                pdf_path=pdf_file,
+            )
 
     matin_summary = (
         f"📊 **Matin Daily Job Scout ({run_date}):** Evaluated **{matin_eval_count}** new jobs "
         f"(AF:{af_m}, TT:{tt_m}, JS:{js_m}, SerpApi:{matin_serp_add} [used {matin_serp_used}q: 75% Övrigt / 25% Sthlm]) • "
-        f"Found **{len(matin_matches)}** matches (7+) • {quota_footer}"
+        f"Found **{len(matin_matches)}** matches (7+, **{len(letters_map)}** PB-PDF:er genererade) • {quota_footer}"
     )
     requests.post(DISCORD_WEBHOOK_URL_MATIN, json={"content": matin_summary}, timeout=15)
 
@@ -1555,8 +1797,15 @@ def main():
         unique_hits = sum(1 for _, _, j in anthon_matches if j.get("is_unique_anthon"))
         for jid, ev, job_item in anthon_matches[:25]:
             send_discord_embed(
-                DISCORD_WEBHOOK_URL_ANTHON, jid, ev, job_item, quota_footer, run_date, today,
+                DISCORD_WEBHOOK_URL_ANTHON,
+                jid,
+                ev,
+                job_item,
+                quota_footer,
+                run_date,
+                today,
                 is_unique_anthon=bool(job_item.get("is_unique_anthon")),
+                pdf_path=None,
             )
 
         anthon_summary = (
@@ -1567,7 +1816,7 @@ def main():
         requests.post(DISCORD_WEBHOOK_URL_ANTHON, json={"content": anthon_summary}, timeout=15)
 
     print(
-        f"Done. Matin sent {min(len(matin_matches), 25)} | Anthon sent {min(len(anthon_matches), 25)}.",
+        f"Done. Matin sent {min(len(matin_matches), 25)} ({len(letters_map)} PB) | Anthon sent {min(len(anthon_matches), 25)}.",
         flush=True,
     )
 
